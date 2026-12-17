@@ -8,7 +8,7 @@ import requests
 import pymupdf
 import chromadb
 import torch
-import spaces
+
 
 from bs4 import BeautifulSoup
 from sentence_transformers import SentenceTransformer
@@ -420,4 +420,8 @@ with gr.Blocks(title="RAG Intelligence Hub", theme=gr.themes.Soft()) as demo:
 
 
 if __name__ == "__main__":
-    demo.queue().launch()
+    port = int(os.environ.get("PORT", 7860))
+    demo.queue().launch(
+        server_name="0.0.0.0",
+        server_port=port
+    )
