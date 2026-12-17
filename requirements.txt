@@ -1,0 +1,12 @@
+
+gradio
+sentence-transformers
+transformers
+torch
+chromadb
+pymupdf
+pypdf
+numpy
+pandas
+requests
+beautifulsoup4
