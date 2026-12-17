@@ -1,13 +1,14 @@
 import os
-import glob
+from pathlib import Path
 from datetime import date
 from functools import lru_cache
 
 import gradio as gr
 import requests
-import fitz
+import pymupdf
 import chromadb
 import torch
+import spaces
 
 from bs4 import BeautifulSoup
 from sentence_transformers import SentenceTransformer
@@ -15,7 +16,15 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 
 
-# ---------------- CONFIGURATION ----------------
+# ============================================================
+# RAG INTELLIGENCE HUB — Hugging Face Gradio + ZeroGPU
+# Tasks:
+#   1. Zong Telecom Websites
+#   2. UMT Undergraduate Participants' Handbook
+# ============================================================
+
+APP_DIR = Path(__file__).resolve().parent
+PDF_PATH = APP_DIR / "Handbook Undergraduate Studies 2025-26 050526.pdf"
 
 URLS = [
     "https://www.zong.com.pk/international-roaming",
@@ -23,27 +32,39 @@ URLS = [
     "https://www.zong.com.pk/contact-us",
 ]
 
+EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
+GENERATION_MODEL = "google/flan-t5-small"
+
 CHUNK_SIZE = 500
 CHUNK_OVERLAP = 100
 TOP_K = 3
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"
-GENERATION_MODEL = "google/flan-t5-small"
+MAX_DISTANCE = 0.72
+
+# Keep the vector database alive for this Space process.
+CHROMA_CLIENT = chromadb.EphemeralClient()
 
 
-# ---------------- MODEL LOADING ----------------
+def split_documents(documents):
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
 
-@lru_cache(maxsize=1)
-def load_models():
-    embedder = SentenceTransformer(EMBEDDING_MODEL)
-    tokenizer = AutoTokenizer.from_pretrained(GENERATION_MODEL)
-    model = AutoModelForSeq2SeqLM.from_pretrained(GENERATION_MODEL)
+    chunks = []
+    for doc_index, doc in enumerate(documents):
+        parts = splitter.split_text(doc["text"])
+        for part_index, part in enumerate(parts):
+            metadata = {
+                key: value
+                for key, value in doc.items()
+                if key != "text"
+            }
+            metadata["chunk_id"] = f"chunk_{doc_index}_{part_index}"
+            chunks.append({"text": part, "metadata": metadata})
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = model.to(device).eval()
-    return embedder, tokenizer, model, device
+    return chunks
 
-
-# ---------------- DOCUMENT LOADING ----------------
 
 def load_websites():
     documents = []
@@ -53,60 +74,60 @@ def load_websites():
             response = requests.get(
                 url,
                 timeout=25,
-                headers={"User-Agent": "Mozilla/5.0"}
+                headers={"User-Agent": "Mozilla/5.0"},
             )
             response.raise_for_status()
 
             soup = BeautifulSoup(response.text, "html.parser")
-            for tag in soup(["script", "style", "nav", "footer",
-                             "header", "noscript"]):
+            for tag in soup(
+                ["script", "style", "nav", "footer", "header", "noscript"]
+            ):
                 tag.decompose()
 
             content = soup.get_text(separator="\n", strip=True)
             if content:
-                documents.append({
-                    "text": content,
-                    "url": url,
-                    "access_date": str(date.today()),
-                    "source": "Zong Website",
-                })
+                documents.append(
+                    {
+                        "text": content,
+                        "url": url,
+                        "access_date": str(date.today()),
+                    }
+                )
+            else:
+                print(f"Warning: no readable text found at {url}")
+
         except Exception as exc:
-            print(f"Website loading warning for {url}: {exc}")
+            print(f"Warning: could not load {url}: {exc}")
+
+    if not documents:
+        raise RuntimeError(
+            "Could not load content from any Zong website. "
+            "Please try restarting the Space."
+        )
 
     return documents
 
 
-def find_handbook_pdf():
-    # Put the UMT handbook PDF in the same Space repository as app.py.
-    pdf_files = glob.glob("*.pdf")
-    if not pdf_files:
+def load_handbook():
+    if not PDF_PATH.exists():
         raise FileNotFoundError(
-            "UMT handbook PDF was not found. Upload the PDF to the Space "
-            "repository beside app.py."
+            f"Required PDF not found: {PDF_PATH.name}. "
+            "Upload this PDF to the root of your Hugging Face/GitHub repository."
         )
 
-    # Prefer a filename containing 'handbook' if more than one PDF exists.
-    for filename in pdf_files:
-        if "handbook" in os.path.basename(filename).lower():
-            return filename
-    return pdf_files[0]
-
-
-def load_handbook():
-    pdf_path = find_handbook_pdf()
     documents = []
-
-    with fitz.open(pdf_path) as pdf:
-        for page_number, page in enumerate(pdf, start=1):
+    with pymupdf.open(PDF_PATH) as pdf:
+        for page_number, page in enumerate(pdf):
             content = page.get_text(sort=True).strip()
             if content:
-                documents.append({
-                    "text": content,
-                    "document_title": os.path.basename(pdf_path),
-                    "edition": "2025-2026",
-                    "page": page_number,
-                    "source": "UMT Student Handbook",
-                })
+                documents.append(
+                    {
+                        "text": content,
+                        "document_title": "UMT Undergraduate Participants Handbook",
+                        "edition": "2025-2026",
+                        "page": page_number + 1,
+                    }
+                )
 
     if not documents:
         raise RuntimeError("No readable text was found in the UMT handbook PDF.")
@@ -114,54 +135,20 @@ def load_handbook():
     return documents
 
 
-# ---------------- CHUNKING AND VECTOR INDEX ----------------
-
-def split_documents(documents):
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=CHUNK_SIZE,
-        chunk_overlap=CHUNK_OVERLAP,
-        separators=["\n\n", "\n", ". ", " ", ""],
-    )
-
-    records = []
-    for doc_number, doc in enumerate(documents):
-        for chunk_number, part in enumerate(splitter.split_text(doc["text"])):
-            metadata = {key: value for key, value in doc.items() if key != "text"}
-            metadata["chunk_id"] = f"chunk_{doc_number}_{chunk_number}"
-            records.append({"text": part, "metadata": metadata})
-
-    return records
-
-
-def create_collection(client, name, chunks, embedder):
-    if not chunks:
-        raise RuntimeError(f"No text chunks were created for {name}.")
-
-    collection = client.create_collection(
-        name=name,
-        metadata={"hnsw:space": "cosine"},
-    )
-
-    texts = [item["text"] for item in chunks]
-    embeddings = embedder.encode(
-        texts,
-        normalize_embeddings=True,
-        show_progress_bar=False,
-    ).tolist()
-
-    collection.add(
-        ids=[item["metadata"]["chunk_id"] for item in chunks],
-        documents=texts,
-        metadatas=[item["metadata"] for item in chunks],
-        embeddings=embeddings,
-    )
-    return collection, len(chunks)
+@lru_cache(maxsize=1)
+def load_models():
+    """Load both models on CPU; move the generation model to ZeroGPU only per request."""
+    embedder = SentenceTransformer(EMBEDDING_MODEL, device="cpu")
+    tokenizer = AutoTokenizer.from_pretrained(GENERATION_MODEL)
+    llm = AutoModelForSeq2SeqLM.from_pretrained(GENERATION_MODEL)
+    llm.to("cpu")
+    llm.eval()
+    return embedder, tokenizer, llm
 
 
 @lru_cache(maxsize=1)
 def build_knowledge_bases():
-    embedder, tokenizer, model, device = load_models()
-    client = chromadb.EphemeralClient()
+    embedder, _, _ = load_models()
 
     website_docs = load_websites()
     handbook_docs = load_handbook()
@@ -169,24 +156,46 @@ def build_knowledge_bases():
     website_chunks = split_documents(website_docs)
     handbook_chunks = split_documents(handbook_docs)
 
-    website_index, website_count = create_collection(
-        client, "zong_telecom", website_chunks, embedder
+    website_index = CHROMA_CLIENT.get_or_create_collection(
+        name="zong_telecom",
+        metadata={"hnsw:space": "cosine"},
     )
-    handbook_index, handbook_count = create_collection(
-        client, "umt_handbook", handbook_chunks, embedder
+    handbook_index = CHROMA_CLIENT.get_or_create_collection(
+        name="umt_handbook",
+        metadata={"hnsw:space": "cosine"},
     )
+
+    for chunks, collection in [
+        (website_chunks, website_index),
+        (handbook_chunks, handbook_index),
+    ]:
+        # Avoid duplicate inserts if the function is called again in this process.
+        if collection.count() == 0 and chunks:
+            texts = [chunk["text"] for chunk in chunks]
+            embeddings = embedder.encode(
+                texts,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            ).tolist()
+
+            collection.add(
+                ids=[chunk["metadata"]["chunk_id"] for chunk in chunks],
+                documents=texts,
+                metadatas=[chunk["metadata"] for chunk in chunks],
+                embeddings=embeddings,
+            )
 
     return (
-        embedder, tokenizer, model, device,
-        website_index, handbook_index,
-        website_count, handbook_count,
+        website_index,
+        handbook_index,
+        website_index.count(),
+        handbook_index.count(),
     )
 
 
-# ---------------- RETRIEVAL ----------------
-
-def retrieve(question, collection, embedder):
-    if collection.count() == 0:
+def retrieve(question, index, embedder):
+    total = index.count()
+    if total == 0:
         return []
 
     question_vector = embedder.encode(
@@ -194,171 +203,221 @@ def retrieve(question, collection, embedder):
         normalize_embeddings=True,
     ).tolist()
 
-    results = collection.query(
+    results = index.query(
         query_embeddings=[question_vector],
-        n_results=min(TOP_K, collection.count()),
+        n_results=min(TOP_K, total),
         include=["documents", "metadatas", "distances"],
     )
 
     passages = []
-    for index, text in enumerate(results["documents"][0]):
-        passages.append({
-            "text": text,
-            "metadata": results["metadatas"][0][index],
-            "distance": results["distances"][0][index],
-        })
+    if not results.get("documents") or not results["documents"][0]:
+        return passages
+
+    for i, text in enumerate(results["documents"][0]):
+        passages.append(
+            {
+                "text": text,
+                "metadata": results["metadatas"][0][i],
+                "distance": results["distances"][0][i],
+            }
+        )
+
     return passages
 
 
-# ---------------- ANSWER GENERATION ----------------
+@spaces.GPU(duration=120)
+def answer_question(question, task):
+    """This decorated function is the GPU entry point required by ZeroGPU."""
+    question = (question or "").strip()
+    if not question:
+        return "Please enter a question.", "No evidence to display."
 
-def generate_answer(question, passages, tokenizer, model, device):
+    embedder, tokenizer, llm = load_models()
+    website_index, handbook_index, _, _ = build_knowledge_bases()
+
+    if task == "Task 1 - Zong Telecom Websites":
+        active_index = website_index
+    else:
+        active_index = handbook_index
+
+    passages = retrieve(question, active_index, embedder)
+
     if not passages:
-        return "Insufficient evidence found in the indexed sources."
+        return (
+            "Insufficient evidence found in the indexed sources.",
+            "No source passages were retrieved.",
+        )
 
-    if passages[0]["distance"] > 0.72:
-        return "Insufficient evidence found in the indexed sources."
+    if passages[0]["distance"] > MAX_DISTANCE:
+        evidence = format_evidence(passages)
+        return "Insufficient evidence found in the indexed sources.", evidence
 
-    context = "\n\n".join(item["text"] for item in passages)
+    context = "\n\n".join(passage["text"] for passage in passages)
     prompt = (
-        "Answer the question using ONLY the context below. "
-        "Do not use outside knowledge. If the context does not contain "
-        "the answer, say: Insufficient evidence.\n\n"
+        "Answer the question using ONLY the given context. "
+        "Do not use outside knowledge. "
+        "If the context does not contain the answer, say "
+        "'Insufficient evidence'.\n\n"
         f"Context: {context[:3000]}\n\n"
         f"Question: {question}\n"
         "Answer:"
     )
 
-    inputs = tokenizer(
-        prompt,
-        return_tensors="pt",
-        truncation=True,
-        max_length=512,
-    ).to(device)
-
-    with torch.no_grad():
-        output = model.generate(
-            **inputs,
-            max_new_tokens=120,
-            do_sample=False,
-        )
-
-    return tokenizer.decode(output[0], skip_special_tokens=True).strip()
-
-
-# ---------------- GRADIO INTERFACE ----------------
-
-def answer_question(task, question):
-    if not question or not question.strip():
-        return "Please enter a question first.", "", "Waiting for a question."
+    # ZeroGPU grants GPU access only while this decorated function is running.
+    use_gpu = torch.cuda.is_available()
+    device = "cuda" if use_gpu else "cpu"
 
     try:
-        (
-            embedder, tokenizer, model, device,
-            website_index, handbook_index,
-            website_count, handbook_count,
-        ) = build_knowledge_bases()
+        llm.to(device)
+        inputs = tokenizer(
+            prompt,
+            return_tensors="pt",
+            truncation=True,
+            max_length=512,
+        ).to(device)
 
-        if task == "Task 1 — Zong Telecom Websites":
-            active_index = website_index
-            indexed_count = website_count
-        else:
-            active_index = handbook_index
-            indexed_count = handbook_count
-
-        passages = retrieve(question.strip(), active_index, embedder)
-        answer = generate_answer(
-            question.strip(), passages, tokenizer, model, device
-        )
-
-        evidence_parts = []
-        for number, passage in enumerate(passages, start=1):
-            metadata = passage["metadata"]
-            source = metadata.get("url") or metadata.get("document_title", "UMT Handbook")
-            page = metadata.get("page")
-            citation = f"Page: {page}" if page else f"Source: {source}"
-
-            evidence_parts.append(
-                f"**Passage {number}**\n\n"
-                f"{passage['text']}\n\n"
-                f"_{citation} · Chunk: {metadata.get('chunk_id', 'N/A')} "
-                f"· Distance: {passage['distance']:.4f}_"
+        with torch.inference_mode():
+            output = llm.generate(
+                **inputs,
+                max_new_tokens=120,
+                do_sample=False,
             )
 
-        evidence = "\n\n---\n\n".join(evidence_parts) if evidence_parts else (
-            "No supporting passages were retrieved."
+        answer = tokenizer.decode(output[0], skip_special_tokens=True).strip()
+    finally:
+        # Return the cached model to CPU after each request.
+        if use_gpu:
+            llm.to("cpu")
+            torch.cuda.empty_cache()
+
+    if not answer:
+        answer = "Insufficient evidence found in the indexed sources."
+
+    return answer, format_evidence(passages)
+
+
+def format_evidence(passages):
+    if not passages:
+        return "No evidence was retrieved."
+
+    sections = []
+    for number, passage in enumerate(passages, start=1):
+        metadata = passage["metadata"]
+        details = [
+            f"**Source Passage {number}**",
+            passage["text"],
+        ]
+
+        if "page" in metadata:
+            details.append(f"PDF page: {metadata['page']}")
+        if "url" in metadata:
+            details.append(f"Source URL: {metadata['url']}")
+
+        details.append(f"Chunk ID: {metadata.get('chunk_id', 'N/A')}")
+        details.append(f"Retrieval distance: {passage['distance']:.4f}")
+        sections.append("\n\n".join(details))
+
+    return "\n\n---\n\n".join(sections)
+
+
+def respond(question, task, history):
+    try:
+        answer, evidence = answer_question(question, task)
+        history = history or []
+        history.append(
+            {
+                "task": task,
+                "question": question,
+                "answer": answer,
+            }
         )
 
-        status = (
-            f"Knowledge base ready · {indexed_count} chunks indexed · "
-            f"Device: {device}"
+        history_text = "\n\n".join(
+            f"**{item['task']}**\n\n"
+            f"**Q:** {item['question']}\n\n"
+            f"**A:** {item['answer']}"
+            for item in reversed(history[-10:])
         )
-        return answer, evidence, status
+        return answer, evidence, history_text, history, ""
 
     except Exception as exc:
+        error = f"Application error: {type(exc).__name__}: {exc}"
+        return error, "Evidence could not be generated.", "", history or [], ""
+
+
+def show_status():
+    try:
+        _, _, website_count, handbook_count = build_knowledge_bases()
         return (
-            "The application could not process this question.",
-            f"**Error details:** {str(exc)}",
-            "Please check the Space logs and confirm that the PDF is uploaded.",
+            "Knowledge bases are ready.\n\n"
+            f"- Zong website chunks: **{website_count}**\n"
+            f"- UMT handbook chunks: **{handbook_count}**"
+        )
+    except Exception as exc:
+        return (
+            f"**Setup error:** {type(exc).__name__}: {exc}\n\n"
+            "Check that the handbook PDF is present in the repository "
+            "and that the Space has finished installing requirements."
         )
 
 
-with gr.Blocks(theme=gr.themes.Soft(), title="RAG Intelligence Hub") as demo:
+with gr.Blocks(title="RAG Intelligence Hub", theme=gr.themes.Soft()) as demo:
     gr.Markdown(
         """
         # 🤖 RAG Intelligence Hub
-        ### Retrieval-Augmented Generation for Zong Telecom and UMT Student Handbook
+        An AI-powered Retrieval-Augmented Generation system for Zong Telecom
+        websites and the UMT Undergraduate Participants' Handbook.
 
-        Ask questions and receive answers grounded in the indexed documents,
-        with supporting passages and source details.
+        Select a knowledge base, ask a question, and review the supporting evidence.
         """
     )
 
     with gr.Row():
-        task = gr.Radio(
-            choices=[
-                "Task 1 — Zong Telecom Websites",
-                "Task 2 — UMT Student Handbook",
-            ],
-            value="Task 1 — Zong Telecom Websites",
-            label="Select Assignment Task",
-        )
+        with gr.Column(scale=1):
+            task_dropdown = gr.Dropdown(
+                choices=[
+                    "Task 1 - Zong Telecom Websites",
+                    "Task 2 - UMT Student Handbook",
+                ],
+                value="Task 1 - Zong Telecom Websites",
+                label="Choose RAG Application",
+            )
+            question_box = gr.Textbox(
+                label="Enter your question",
+                placeholder="Type your question here...",
+                lines=3,
+            )
+            submit_button = gr.Button("🔍 Get Answer", variant="primary")
+            clear_button = gr.Button("Clear question")
 
-    question = gr.Textbox(
-        label="Your question",
-        placeholder="For example: How can I activate international roaming?",
-        lines=2,
+        with gr.Column(scale=2):
+            answer_box = gr.Markdown()
+            with gr.Accordion("📚 Supporting Evidence", open=True):
+                evidence_box = gr.Markdown()
+
+    with gr.Accordion("🕘 Question History", open=False):
+        history_box = gr.Markdown()
+    history_state = gr.State([])
+
+    status_box = gr.Markdown("Knowledge bases will load when the first question is submitted.")
+
+    submit_button.click(
+        fn=respond,
+        inputs=[question_box, task_dropdown, history_state],
+        outputs=[answer_box, evidence_box, history_box, history_state, question_box],
     )
-
-    submit = gr.Button("🔍 Get Answer", variant="primary")
-
-    answer = gr.Markdown(label="Answer")
-    status = gr.Markdown("Application will initialize when you submit your first question.")
-
-    with gr.Accordion("📚 Supporting Evidence and Citations", open=True):
-        evidence = gr.Markdown("Retrieved source passages will appear here.")
-
-    submit.click(
-        fn=answer_question,
-        inputs=[task, question],
-        outputs=[answer, evidence, status],
+    question_box.submit(
+        fn=respond,
+        inputs=[question_box, task_dropdown, history_state],
+        outputs=[answer_box, evidence_box, history_box, history_state, question_box],
     )
-    question.submit(
-        fn=answer_question,
-        inputs=[task, question],
-        outputs=[answer, evidence, status],
+    clear_button.click(
+        fn=lambda: ("",),
+        inputs=[],
+        outputs=[question_box],
     )
-
-    gr.Markdown(
-        """
-        ---
-        **Models and tools:** Sentence Transformers · ChromaDB · FLAN-T5 · Gradio
-
-        **Note:** Answers are based on the indexed sources. If relevant evidence
-        is not found, the system reports insufficient evidence.
-        """
-    )
+    demo.load(fn=show_status, inputs=[], outputs=[status_box])
 
 
 if __name__ == "__main__":
-    demo.launch()
+    demo.queue().launch()
