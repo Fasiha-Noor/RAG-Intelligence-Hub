@@ -1,0 +1,12 @@
+
+streamlit
+requests
+beautifulsoup4
+pymupdf
+chromadb
+sentence-transformers
+langchain-text-splitters
+transformers
+torch
+sentencepiece
+
