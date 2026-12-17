@@ -1,12 +1,10 @@
-
-streamlit
+gradio
 requests
 beautifulsoup4
-pymupdf
+PyMuPDF
 chromadb
 sentence-transformers
 langchain-text-splitters
 transformers
 torch
-sentencepiece
 
